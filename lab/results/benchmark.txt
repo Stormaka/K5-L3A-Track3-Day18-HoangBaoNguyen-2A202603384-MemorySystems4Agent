@@ -1,0 +1,26 @@
+== Standard benchmark: 10 conversations, 101 turns, 14 recall questions ==
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---|---|---|---|---|---|
+| Baseline | 3269 | 14819 | 0.00 | 2.00 | 0 | 0 |
+| Advanced | 3193 | 25792 | 1.00 | 4.96 | 811 | 0 |
+
+== Long-Context Stress benchmark: 1 conversations, 16 turns, 3 recall questions ==
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---|---|---|---|---|---|
+| Baseline | 2891 | 22732 | 0.00 | 2.00 | 0 | 0 |
+| Advanced | 3055 | 10402 | 1.00 | 4.67 | 900 | 15 |
+
+
+== Đối chiếu: chạy lần 2 với state sạch ==
+== Standard benchmark: 10 conversations, 101 turns, 14 recall questions ==
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---|---|---|---|---|---|
+| Baseline | 3269 | 14819 | 0.00 | 2.00 | 0 | 0 |
+| Advanced | 3193 | 25792 | 1.00 | 4.96 | 811 | 0 |
+
+== Long-Context Stress benchmark: 1 conversations, 16 turns, 3 recall questions ==
+| Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions |
+|---|---|---|---|---|---|---|
+| Baseline | 2891 | 22732 | 0.00 | 2.00 | 0 | 0 |
+| Advanced | 3055 | 10402 | 1.00 | 4.67 | 900 | 15 |
+
