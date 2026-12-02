@@ -1,0 +1,16 @@
+# Live vs offline — bonus B3 (model: gpt-4o-mini)
+
+Subset benchmark: 2 conversations, 20 turns, 3 recall questions; cùng giao thức `run_agent_benchmark`, state tạm riêng cho mỗi agent, recall mỗi câu một thread mới.
+
+| Agent | Agent tokens only (est) | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions | API input | API output | Calls | ~Chi phí |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Baseline offline | 627 | 2754 | 0.00 | 2.00 | 0 | 0 |
+| Baseline live | 1237 | 6832 | 0.00 | 2.00 | 0 | 0 | 6832 input | 1096 output | 23 calls | ~$0.0017 |
+| Advanced offline | 555 | 3898 | 1.00 | 5.00 | 393 | 0 |
+| Advanced live | 926 | 24840 | 1.00 | 5.00 | 271 | 0 | 24840 input | 1905 output | 23 calls | ~$0.0049 |
+
+Ghi chú:
+- ~Chi phí ước tính theo giá niêm yết OpenAI cho gpt-4o-mini ($0.15/1M input, $0.6/1M output); giá thực tế của reseller có thể khác.
+- 'Prompt tokens processed' của live là input tokens thật provider báo về;
+'Agent tokens only (est)' vẫn dùng estimator len/4 chung với offline để so trực tiếp.
+- Log đã tự loại secret: mọi chuỗi `sk-...` được thay bằng sk-***REDACTED***.

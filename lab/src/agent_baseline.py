@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from config import LabConfig, load_config
+from live_utils import invoke_with_retry, pace_between_live_turns
 from memory_store import (
     compose_topic_answer,
     detect_question_topics,
@@ -12,10 +13,14 @@ from memory_store import (
     is_question_like,
     merge_facts,
 )
-from model_provider import build_chat_model
+from model_provider import build_chat_model, input_tokens_from_usage, message_text, turn_messages
 
 BASELINE_ACK = "Mình đã ghi nhận thông tin bạn chia sẻ trong phiên này."
 BASELINE_NO_INFO = "Mình chưa có thông tin này trong phiên hiện tại."
+
+BASELINE_LIVE_SYSTEM = (
+    "Bạn là trợ lý AI tiếng Việt. Trả lời ngắn gọn, rõ ý, bằng tiếng Việt."
+)
 
 
 @dataclass
@@ -26,13 +31,11 @@ class SessionState:
 
 
 class BaselineAgent:
-    """TODO CP2: implement Agent A.
+    """Agent A — within-session memory: lịch sử theo thread, không có persistent memory.
 
-    Baseline chỉ có within-session memory:
-    - Lịch sử gắn với `thread_id`; thread mới bắt đầu không có fact cũ.
-    - Không tạo/đọc `User.md` — `memory_file_size` và compaction luôn là 0.
-    - Trả lời câu hỏi bằng fact có TRONG THREAD (dùng lại heuristic trích fact),
-      thread trống thì trả lời chưa có thông tin, không bịa fact.
+    Live mode (bonus B3) dùng LangChain `create_agent` + `InMemorySaver`: lịch sử
+    hội thoại gắn với `thread_id` trong RAM của checkpointer, vẫn KHÔNG ghi file
+    hay mang fact sang thread mới — đúng tinh thần đối chứng của Baseline.
     """
 
     def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
@@ -40,20 +43,18 @@ class BaselineAgent:
         self.force_offline = force_offline
         self.sessions: dict[str, SessionState] = {}
 
-        # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
-        # if not force_offline and self.config.live_mode:
-        #     self.langchain_agent = self._maybe_build_langchain_agent()
-        self.langchain_agent = None
+        # Bonus B3: live chỉ bật khi .env cấu hình provider và không ép offline;
+        # test/benchmark core luôn ép offline nên không bao giờ gọi mạng.
+        self._live = bool(self.config.live_mode) and not force_offline
+        self.langchain_agent = self._maybe_build_langchain_agent() if self._live else None
+        # Tổng usage thật provider báo về (đối chứng chi phí live trong bonus B3).
+        self.live_api_usage = {"input": 0, "output": 0, "calls": 0}
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """Trả về dict có `response` (str) cùng prompt token của lượt đó.
+        """Trả về dict có `response` (str) cùng prompt token của lượt đó."""
 
-        Live mode là bonus; bản nộp offline luôn để `langchain_agent = None`
-        nên mọi lượt đều đi đường offline xác định, không gọi mạng.
-        """
-
-        if self.langchain_agent is not None:
-            raise NotImplementedError("Live mode là bonus, chưa bật trong bản nộp offline.")
+        if self._live:
+            return self._reply_live(thread_id, message)
         return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
@@ -71,6 +72,10 @@ class BaselineAgent:
     def memory_file_size(self, user_id: str) -> int:
         # Baseline has no persistent memory file, so memory growth is always 0.
         return 0
+
+    # ------------------------------------------------------------------
+    # Offline (CP2)
+    # ------------------------------------------------------------------
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
         """Một lượt offline: append -> đo prompt -> sinh response -> append -> cộng counter.
@@ -100,12 +105,74 @@ class BaselineAgent:
         topics = detect_question_topics(message)
         return compose_topic_answer(facts, topics, BASELINE_NO_INFO)
 
-    def _maybe_build_langchain_agent(self):
-        """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
+    # ------------------------------------------------------------------
+    # Bonus B3: live mode
+    # ------------------------------------------------------------------
 
-        Optionally wire `create_agent` + `InMemorySaver` here.
+    def _reply_live(self, thread_id: str, message: str) -> dict[str, Any]:
+        """Một lượt live: model thật + checkpointer theo thread_id (within-session).
 
-        Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
+        Gọi qua `invoke_with_retry` (bonus B3): reseller API có thể trả 429 rate
+        limit hoặc request treo, khi đó backoff rồi thử lại thay vì làm sập cả benchmark.
         """
 
-        raise NotImplementedError
+        result = invoke_with_retry(
+            lambda: self.langchain_agent.invoke(
+                {"messages": [{"role": "user", "content": message}]},
+                {"configurable": {"thread_id": thread_id}},
+            )
+        )
+        pace_between_live_turns()
+        print(f"[live baseline] thread={thread_id}", flush=True)
+        messages = turn_messages(result["messages"])
+        response_text = message_text(messages[-1]) if messages else ""
+        api_input = input_tokens_from_usage(messages)
+        api_output = sum(
+            int(getattr(m, "usage_metadata", {}).get("output_tokens", 0))
+            for m in messages
+            if getattr(m, "usage_metadata", None)
+        )
+        self.live_api_usage["input"] += api_input or 0
+        self.live_api_usage["output"] += api_output
+        self.live_api_usage["calls"] += 1
+
+        # Prompt counter live dùng input tokens thật provider báo về; agent tokens
+        # vẫn đo bằng estimator dùng chung để so sánh trực tiếp với bản offline.
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.prompt_tokens_processed += api_input or 0
+        session.token_usage += estimate_tokens(message) + estimate_tokens(response_text)
+        session.messages.append({"role": "user", "content": message})
+        session.messages.append({"role": "assistant", "content": response_text})
+        return {
+            "response": response_text,
+            "prompt_tokens": api_input,
+            "mode": "live",
+            "api_input_tokens": api_input,
+            "api_output_tokens": api_output,
+        }
+
+    def _maybe_build_langchain_agent(self):
+        """TUỲ CHỌN (bonus live mode) — LangChain agent cho Baseline live.
+
+        `build_chat_model(self.config.model)` chạy với mọi provider được hỗ trợ;
+        `InMemorySaver` + `thread_id` giữ lịch sử trong phiên — và vì checkpointer
+        chỉ nằm trên RAM, Baseline vẫn "quên" khi benchmark dùng thread mới.
+        """
+
+        from langchain.agents import create_agent
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        model = build_chat_model(self.config.model)
+        # Reseller thi thoảng giữ request treo: giới hạn 60s để client tự thoát
+        # và `invoke_with_retry` lo phần thử lại. Thuộc tính tuỳ provider, gán
+        # không được thì dùng default — không ảnh hưởng giao thức benchmark.
+        try:
+            model.request_timeout = 60
+        except Exception:  # noqa: BLE001 - pydantic có thể chặn gán field
+            pass
+        return create_agent(
+            model,
+            tools=[],
+            system_prompt=BASELINE_LIVE_SYSTEM,
+            checkpointer=InMemorySaver(),
+        )

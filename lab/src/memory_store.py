@@ -4,6 +4,7 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from vi_text import find_known_locations, normalize_text, split_sentences
@@ -132,8 +133,10 @@ _LOCATION_NOISE_AFTER = (
     "như ví dụ", "ví dụ cũ", "đi họp", "nơi đi họp", "công tác", "du lịch",
     "đi phượt", "để thăm", "chỉ là",
 )
-# Giá trị bắt đầu bằng các từ này là mệnh đề so sánh/chỉ dẫn, không phải fact.
-_VALUE_DROP_PREFIXES = ("hơn", "thì", "là", "mình", "tôi", "bạn")
+# Giá trị bắt đầu bằng các TỪ ĐẦU này là mệnh đề so sánh/chỉ dẫn, không phải fact.
+# So khớp theo từ đầu tiên (không dùng startswith thô) để không vứt oan "làm ..." —
+# "làm" khác "là" nhưng startswith("là") là True.
+_VALUE_DROP_PREFIXES = frozenset({"hơn", "thì", "là", "mình", "tôi", "bạn"})
 # Dừng lấy giá trị tại các từ nối đầu tiên (tính theo từng field ở _FIELD_STOPS dưới).
 _FIELD_STOPS: dict[str, tuple[str, ...]] = {
     "name": (",", " và ", " nhưng ", " nhé"),
@@ -203,7 +206,7 @@ def _clean_value(raw: str, field: str) -> str:
         if index > 0:
             value = value[:index].strip(".,;: ").strip()
     value = value.strip(".,;:!?'\"…").strip()
-    if not value or value.casefold().startswith(_VALUE_DROP_PREFIXES):
+    if not value or value.casefold().split(" ", 1)[0] in _VALUE_DROP_PREFIXES:
         return ""
     return value
 
@@ -283,6 +286,67 @@ def extract_profile_updates(message: str) -> dict[str, str]:
                 facts[field] = value
                 break
     return facts
+
+
+# ---------------------------------------------------------------------------
+# Bonus B1: confidence cho từng fact
+# ---------------------------------------------------------------------------
+
+# Từ suy đoán/thử nghiệm khiến câu khẳng định kém tin cậy: fact từ những câu này
+# chỉ được ghi vào User.md khi ngưỡng confidence hạ thấp.
+_HEDGE_MARKERS = (
+    "hình như", "có vẻ", "chắc", "tạm thời", "đang cân nhắc", "nghĩ về chuyện",
+    "hay là", "có thể", "chưa chắc", "đang thử", "tính",
+)
+_HEDGE_CONFIDENCE = 0.4
+_FULL_CONFIDENCE = 1.0
+
+
+def sentence_confidence(sentence: str) -> float:
+    """Độ tin cậy của một câu: 1.0 cho khẳng định trực tiếp, 0.4 khi có từ suy đoán."""
+
+    folded = sentence.casefold()
+    if any(marker in folded for marker in _HEDGE_MARKERS):
+        return _HEDGE_CONFIDENCE
+    return _FULL_CONFIDENCE
+
+
+def extract_facts_with_confidence(message: str) -> dict[str, tuple[str, float]]:
+    """Như `extract_profile_updates` nhưng kèm confidence từng fact (bonus B1).
+
+    Trả về dict field -> (giá trị, confidence). Agent dùng confidence này để
+    quyết định fact nào đủ tin cậy để ghi vào User.md theo `confidence_threshold`.
+    """
+
+    scored: dict[str, tuple[str, float]] = {}
+    if not isinstance(message, str) or not message.strip():
+        return scored
+    for sentence in split_sentences(message):
+        if _is_skippable_sentence(sentence):
+            continue
+        confidence = sentence_confidence(sentence)
+        location = _extract_location(sentence)
+        if location:
+            scored.setdefault("location", (location, confidence))
+        for field in _FIELD_PATTERNS:
+            if field == "location" or field in scored:
+                continue
+            for value in _iter_pattern_values(sentence, field):
+                scored[field] = (value, confidence)
+                break
+    return scored
+
+
+def filter_by_confidence(
+    scored: dict[str, tuple[str, float]], threshold: float
+) -> dict[str, str]:
+    """Giữ lại fact đủ confidence, trả về dạng field -> giá trị như extraction gốc."""
+
+    return {
+        field: value
+        for field, (value, confidence) in scored.items()
+        if confidence >= threshold
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -419,12 +483,116 @@ def render_profile(user_id: str, facts: dict[str, list[str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# Bonus B2: memory decay có kiểm soát
+#
+# Metadata nằm trong section `## meta` của User.md, mỗi dòng
+# `- <field>.updated: <ISO-8601>` (lần cuối fact được ghi) hoặc
+# `- <field>.used: <ISO-8601>` (lần cuối fact được dùng để trả lời).
+# Decay chỉ bỏ field khi CÓ timestamp và timestamp cũ hơn cửa sổ decay;
+# field chưa từng có metadata sẽ không bị decay (an toàn với hồ sơ cũ).
+# ---------------------------------------------------------------------------
+
+_META_HEADING = "## meta"
+
+
+def now_iso() -> str:
+    """Timestamp UTC ISO-8601 cho metadata (deterministic theo UTC)."""
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_iso(stamp: str) -> datetime:
+    return datetime.fromisoformat(stamp)
+
+
+def render_profile_with_meta(
+    user_id: str, facts: dict[str, list[str]], meta: dict[str, str]
+) -> str:
+    """Hồ sơ chuẩn + section metadata; không có meta nào thì lược bỏ section."""
+
+    body = render_profile(user_id, facts)
+    if not meta:
+        return body
+    lines = [body.rstrip("\n"), "", _META_HEADING]
+    for key in sorted(meta):
+        lines.append(f"- {key}: {meta[key]}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_profile_with_meta(text: str) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Đọc cả fact và metadata; dùng cho decay, ưu tiên timestamp mới nhất."""
+
+    facts = parse_profile(text)
+    meta: dict[str, str] = {}
+    in_meta = False
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped == _META_HEADING:
+            in_meta = True
+            continue
+        if in_meta and stripped.startswith("- ") and ": " in stripped:
+            key, value = stripped[2:].split(": ", 1)
+            old = meta.get(key)
+            if old is None or (_parse_iso(value) >= _parse_iso(old) if "T" in value and "T" in old else False):
+                meta[key] = value
+    return facts, meta
+
+
+def touch_meta(meta: dict[str, str], fields, kind: str, stamp: str) -> dict[str, str]:
+    """Cập nhật metadata `updated`/`used` cho các field vừa ghi hoặc vừa dùng."""
+
+    updated = dict(meta)
+    for field in fields:
+        updated[f"{field}.{kind}"] = stamp
+    return updated
+
+
+def apply_memory_decay(
+    facts: dict[str, list[str]],
+    meta: dict[str, str],
+    now: datetime,
+    decay_days: float,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Bỏ field không được ghi hay nhắc tới trong `decay_days` gần nhất.
+
+    Nguyên tắc "mới nhất thắng": timestamp `used` (fact vừa dùng để trả lời)
+    được ưu tiên so với `updated` (fact vừa ghi). `decay_days <= 0` tắt decay,
+    giữ nguyên mọi field — đây là cấu hình mặc định để không đổi hành vi core.
+    Trả về (facts sống sót, danh sách field bị decay).
+    """
+
+    if decay_days <= 0 or not facts:
+        return {key: list(values) for key, values in facts.items()}, []
+    cutoff = now - timedelta(days=decay_days)
+    surviving: dict[str, list[str]] = {}
+    decayed: list[str] = []
+    for field, values in facts.items():
+        stamp = meta.get(f"{field}.used") or meta.get(f"{field}.updated")
+        if stamp:
+            try:
+                when = _parse_iso(stamp)
+            except ValueError:
+                surviving[field] = list(values)
+                continue
+            if when < cutoff:
+                decayed.append(field)
+                continue
+        surviving[field] = list(values)
+    return surviving, decayed
+
+
 def parse_profile(text: str) -> dict[str, list[str]]:
-    """Đọc lại User.md thành dict field -> list giá trị (persistent recall)."""
+    """Đọc lại User.md thành dict field -> list giá trị (persistent recall).
+
+    Bỏ qua phần metadata `## meta` (bonus B2) nếu có để hàm này luôn trả đúng fact.
+    """
 
     facts: dict[str, list[str]] = {}
     for line in (text or "").splitlines():
         line = line.strip()
+        if line.startswith("## "):
+            break  # phần sau heading là metadata, không phải fact
         if not line.startswith("- ") or ": " not in line:
             continue
         key, value = line[2:].split(": ", 1)
